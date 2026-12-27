@@ -12,24 +12,14 @@ PlasmoidItem {
     // replaced when fresh data arrives, so the panel never blanks out while
     // a background refresh is in flight.
     property var modelsById: ({})
-    // Display order of provider ids (selection order, or arrival order when
-    // following the CLI config).
+    // Selection order, or the order of the last full CLI response.
     property var modelOrder: []
     // Ordered list consumed by the representations.
     property var models: []
     property string globalError: ""
     property bool loading: false
     property int pendingCount: 0
-    // Scope of the batch currently in flight: true when its single command
-    // asked for every provider enabled in the CLI config, false for the
-    // per-provider commands of an explicit widget selection.
-    property bool inFlightUnscoped: false
-    // Cost command of the batch currently in flight. The settings can change
-    // its string mid-flight (proxy or binary path), and the old cost result
-    // must still be recognised as costs, not parsed as a usage payload.
-    property string inFlightCostCommand: ""
-    // A refresh requested while one was running (the provider selection can
-    // change mid-flight). It runs as soon as the current batch completes.
+    // Only configuration changes invalidate the current batch, not timer ticks.
     property bool refreshQueued: false
     property double lastUpdatedMs: -1
     // Ticks every 30s so countdown and "ago" labels stay fresh.
@@ -91,22 +81,21 @@ PlasmoidItem {
         return lines.join("\n")
     }
 
-    onCommandsChanged: root.refresh()
+    onCommandsChanged: {
+        if (root.loading) {
+            root.refreshQueued = true
+        } else {
+            // Coalesce initial bindings and settings applied in the same turn.
+            Qt.callLater(root.refresh)
+        }
+    }
 
     function refresh() {
         if (root.loading) {
-            // The selection changed while a batch was running; run the new
-            // command set as soon as it finishes instead of dropping it.
-            root.refreshQueued = true
             return
         }
         root.loading = true
         root.refreshQueued = false
-        // A selection made now describes the commands dispatched now; a result
-        // arriving later must be interpreted with the scope it was requested
-        // under, not with whatever the settings say when it lands.
-        root.inFlightUnscoped = root.selectedProviders.length === 0
-        root.inFlightCostCommand = root.showCost ? root.costCommand : ""
         root.pendingCount = root.commands.length + (root.showCost ? 1 : 0)
         // Old models stay on screen; the executable engine reruns each
         // command and results merge in as they arrive.
@@ -128,8 +117,8 @@ PlasmoidItem {
         // A failed cost scan keeps the previous numbers; usage is unaffected.
     }
 
-    function handleResult(stdout, stderr, exitCode, unscoped) {
-        var parsed = Parser.parseUsageJson(stdout)
+    function handleResult(stdout, stderr, exitCode) {
+        var parsed = Parser.parseUsageJson(stdout, exitCode)
         if (!parsed.ok) {
             var message = stderr && stderr.trim().length > 0
                 ? stderr.trim().split("\n").pop()
@@ -143,31 +132,13 @@ PlasmoidItem {
         }
         root.globalError = ""
         var now = Date.now()
-        var state = Parser.applyUpdate(root.modelsById, parsed.models, now)
-        // Drop providers the widget no longer follows. applyUpdate() only adds
-        // keys, so a provider disabled in the CodexBar CLI config would stay in
-        // the persisted cache and keep rendering forever. Only a command that
-        // asked for every enabled provider carries the provider list; a
-        // per-provider response describes its own slice and must not prune the
-        // rest, because the selection may have changed while it was in flight.
-        var keepIds = Parser.cacheIds(root.selectedProviders, parsed.models, unscoped)
-        if (keepIds !== null) {
-            state.byId = Parser.pruneProviders(state.byId, keepIds)
-        }
+        var state = Parser.applyUpdate(root.modelsById, parsed.models, now, root.selectedProviders)
         root.modelsById = state.byId
-        if (unscoped) {
-            // Following the CLI config: the unscoped payload is the provider list.
-            root.modelOrder = keepIds
-        }
-        var hadFreshData = parsed.models.some(function(m) { return !m.error })
-        if (hadFreshData) {
+        root.modelOrder = state.order
+        if (parsed.models.some(function(m) { return !m.error })) {
             root.lastUpdatedMs = now
-        }
-        for (var i = 0; i < parsed.models.length; i++) {
-            var id = parsed.models[i].id
-            if (root.modelOrder.indexOf(id) === -1) {
-                root.modelOrder = root.modelOrder.concat([id])
-            }
+        } else if (state.order.length === 0) {
+            root.lastUpdatedMs = -1
         }
         root.rebuildModels()
         root.persistCache()
@@ -204,7 +175,7 @@ PlasmoidItem {
         try {
             var cache = JSON.parse(raw)
             root.modelsById = cache.byId || {}
-            root.modelOrder = cache.order || []
+            root.modelOrder = Array.isArray(cache.order) ? cache.order.filter(Parser.validProviderId) : []
             root.costById = cache.costById || {}
             root.lastUpdatedMs = cache.updatedAtMs !== undefined ? cache.updatedAtMs : -1
             root.rebuildModels()
@@ -219,24 +190,22 @@ PlasmoidItem {
         connectedSources: []
         onNewData: function(source, data) {
             executable.disconnectSource(source)
-            // Read the batch identity before handling: a queued refresh started
-            // below may replace these snapshots.
-            var unscoped = root.inFlightUnscoped
-            var dispatchedCostCommand = root.inFlightCostCommand
-            if (source === dispatchedCostCommand) {
-                root.handleCostResult(data["stdout"] || "")
-            } else {
-                root.handleResult(
-                    data["stdout"] || "",
-                    data["stderr"] || "",
-                    data["exit code"],
-                    unscoped)
-            }
-            root.pendingCount = Math.max(0, root.pendingCount - 1)
-            if (root.pendingCount === 0) {
-                root.loading = false
-                if (root.refreshQueued) {
-                    root.refresh()
+            try {
+                // Never interpret old usage or cost results under new settings.
+                if (!root.refreshQueued) {
+                    if (source === root.costCommand) {
+                        root.handleCostResult(data["stdout"] || "")
+                    } else {
+                        root.handleResult(data["stdout"] || "", data["stderr"] || "", data["exit code"])
+                    }
+                }
+            } finally {
+                root.pendingCount = Math.max(0, root.pendingCount - 1)
+                if (root.pendingCount === 0) {
+                    root.loading = false
+                    if (root.refreshQueued) {
+                        Qt.callLater(root.refresh)
+                    }
                 }
             }
         }
@@ -258,7 +227,7 @@ PlasmoidItem {
 
     Component.onCompleted: {
         root.loadCache()
-        root.refresh()
+        Qt.callLater(root.refresh)
     }
 
     compactRepresentation: CompactRepresentation {}

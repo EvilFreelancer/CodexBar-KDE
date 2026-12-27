@@ -67,7 +67,11 @@ Then add the **CodexBar** widget to a panel or the desktop
   Claude are pre-selected by default). With nothing
   selected the widget follows the providers enabled in the CodexBar CLI config
   (`~/.config/codexbar/config.json`, managed via
-  `codexbar config enable --provider <id>`). Selecting providers here fetches
+  `codexbar config enable --provider <id>`). In this mode, running
+  `codexbar config disable --provider claude` removes Claude from the panel
+  and usage cache on the next full refresh. Disabling the last provider
+  leaves the widget empty. A failed command or malformed response does not
+  clear the cache. Selecting providers here fetches
   each one explicitly (`codexbar usage --provider <id>`), independent of the
   CLI config.
 

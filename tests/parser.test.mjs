@@ -1,5 +1,5 @@
 // BDD tests for package/contents/code/parser.js
-// Run with: node --test tests/
+// Run with: node --test
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
@@ -348,58 +348,73 @@ test("applyUpdate: error without cache shows the error model", () => {
     assert.match(state.byId.gemini.error, /not found/);
 });
 
-test("pruneProviders: drops providers the payload no longer includes", () => {
-    const codex = parser.parseUsageJson(JSON.stringify([CODEX_PAYLOAD])).models;
-    const claude = parser.parseUsageJson(JSON.stringify([CLAUDE_PAYLOAD])).models;
-    const merged = parser.applyUpdate(parser.applyUpdate({}, codex, 1000).byId, claude, 2000);
+function refresh(previous, payload, selected = [], exitCode = 0) {
+    const parsed = parser.parseUsageJson(JSON.stringify(payload), exitCode);
+    if (!parsed.ok) {
+        return previous;
+    }
+    const state = parser.applyUpdate(previous.byId, parsed.models, 2000, selected);
+    return JSON.parse(JSON.stringify(state)); // Simulate persistence and restart.
+}
 
-    const pruned = parser.pruneProviders(merged.byId, ["codex"]);
-    assert.deepEqual(Object.keys(pruned), ["codex"]);
-    assert.equal(pruned.claude, undefined, "a disabled provider must not survive the cache");
+test("full refresh: disabling Claude removes its data and order entry across restarts", () => {
+    const first = refresh({ byId: {} }, [CODEX_PAYLOAD, CLAUDE_PAYLOAD]);
+    const next = refresh(first, [CODEX_PAYLOAD]);
+    assert.deepEqual(Object.keys(next.byId), ["codex"]);
+    assert.deepEqual(next.order, ["codex"]);
+    assert.ok(first.byId.claude, "the previous cache was not mutated");
+    assert.deepEqual(refresh(next, []), { byId: {}, order: [] });
 });
 
-test("pruneProviders: keeps every requested provider and ignores unknown ids", () => {
-    const codex = parser.parseUsageJson(JSON.stringify([CODEX_PAYLOAD])).models;
-    const claude = parser.parseUsageJson(JSON.stringify([CLAUDE_PAYLOAD])).models;
-    const merged = parser.applyUpdate(parser.applyUpdate({}, codex, 1000).byId, claude, 2000);
-
-    const pruned = parser.pruneProviders(merged.byId, ["codex", "claude", "ghost"]);
-    assert.deepEqual(Object.keys(pruned).sort(), ["claude", "codex"]);
+test("full refresh: provider errors keep gauges without keeping disabled providers", () => {
+    const first = refresh({ byId: {} }, [CODEX_PAYLOAD, CLAUDE_PAYLOAD]);
+    const failure = { provider: "codex", error: { kind: "provider", message: "offline" } };
+    const next = refresh(first, [failure], [], 1);
+    assert.deepEqual(next.order, ["codex"]);
+    assert.equal(next.byId.claude, undefined);
+    assert.equal(next.byId.codex.staleError, "offline");
+    assert.deepEqual(next.byId.codex.windows, first.byId.codex.windows);
 });
 
-test("pruneProviders: an empty id list keeps nothing", () => {
-    const codex = parser.parseUsageJson(JSON.stringify([CODEX_PAYLOAD])).models;
-    const state = parser.applyUpdate({}, codex, 1000);
-    assert.deepEqual(parser.pruneProviders(state.byId, []), {});
+test("full refresh: failed commands cannot clear or truncate the cache", () => {
+    const first = refresh({ byId: {} }, [CODEX_PAYLOAD, CLAUDE_PAYLOAD]);
+    for (const payload of [[], [CODEX_PAYLOAD], [{ provider: "codex", error: { kind: "runtime" } }]]) {
+        assert.equal(refresh(first, payload, [], 1), first);
+    }
 });
 
-test("cacheIds: an unscoped payload is the provider list", () => {
-    const models = parser.parseUsageJson(JSON.stringify([CODEX_PAYLOAD, CLAUDE_PAYLOAD])).models;
-    assert.deepEqual(parser.cacheIds([], models, true), ["codex", "claude"]);
+test("full refresh: duplicate ids produce one card in first-seen order", () => {
+    const next = refresh({ byId: {} }, [CLAUDE_PAYLOAD, CODEX_PAYLOAD, CLAUDE_PAYLOAD]);
+    assert.deepEqual(next.order, ["claude", "codex"]);
 });
 
-test("cacheIds: an empty unscoped payload clears the cache", () => {
-    assert.deepEqual(parser.cacheIds([], [], true), []);
+test("scoped refresh: retain other selected gauges and drop unselected entries", () => {
+    const first = refresh({ byId: {} }, [CODEX_PAYLOAD, CLAUDE_PAYLOAD, ERROR_PAYLOAD]);
+    const next = refresh(first, [CODEX_PAYLOAD], ["claude", "codex"]);
+    assert.deepEqual(next.order, ["claude", "codex"]);
+    assert.deepEqual(next.byId.claude, first.byId.claude);
+    assert.equal(next.byId.gemini, undefined);
+    assert.deepEqual(refresh(next, [], next.order), next);
 });
 
-test("cacheIds: an unscoped payload preserves a mid-flight selection", () => {
-    const models = parser.parseUsageJson(JSON.stringify([CODEX_PAYLOAD])).models;
-    assert.deepEqual(parser.cacheIds(["claude"], models, true), ["codex", "claude"],
-        "a provider selected after dispatch keeps its cached gauges until its own fetch returns");
-    assert.deepEqual(parser.cacheIds(["codex"], models, true), ["codex"],
-        "ids already in the payload are not duplicated");
+test("parseUsageJson: malformed entries invalidate the entire list", () => {
+    const badIds = [42, " ", "__proto__", "constructor"].map(provider => ({ provider, usage: {} }));
+    const badUsage = [true, "bad", [], { extraRateWindows: { length: 2 } }];
+    const entries = [null, {}, 3, { provider: "codex" }, ...badIds,
+        ...badUsage.map(usage => ({ provider: "codex", usage }))];
+    for (const entry of entries) {
+        assert.equal(parser.parseUsageJson(JSON.stringify([CODEX_PAYLOAD, entry])).ok, false);
+    }
 });
 
-test("cacheIds: a scoped payload keeps only the selection", () => {
-    const models = parser.parseUsageJson(JSON.stringify([CODEX_PAYLOAD])).models;
-    assert.deepEqual(parser.cacheIds(["codex", "claude"], models, false), ["codex", "claude"],
-        "a selected provider keeps its cached data until its own command returns");
+test("parseCostJson: malformed daily rows and reserved keys are rejected", () => {
+    for (const entry of [{ provider: "codex", daily: [null] }, { provider: "__proto__" }]) {
+        assert.equal(parser.parseCostJson(JSON.stringify([entry])).ok, false);
+    }
 });
 
-test("cacheIds: a scoped payload has no authority once the selection was cleared", () => {
-    const models = parser.parseUsageJson(JSON.stringify([CODEX_PAYLOAD])).models;
-    assert.equal(parser.cacheIds([], models, false), null,
-        "a per-provider response must not be mistaken for the full provider list");
+test("selectionList: a repeated id must not dispatch the same source twice", () => {
+    assert.deepEqual(parser.selectionList("codex, claude,codex"), ["codex", "claude"]);
 });
 
 test("formatAgo: humanized elapsed time", () => {
@@ -487,7 +502,7 @@ test("buildCommands: proxy env vars wrap the CLI call", () => {
     assert.equal(cmds.length, 1);
     assert.match(cmds[0], /https_proxy='http:\/\/127\.0\.0\.1:3128'/);
     assert.match(cmds[0], /HTTPS_PROXY='http:\/\/127\.0\.0\.1:3128'/);
-    assert.match(cmds[0], /--provider codex/);
+    assert.match(cmds[0], /--provider 'codex'/);
 });
 
 test("buildCommands: no proxy means no proxy vars, config mode is one command", () => {
@@ -497,13 +512,21 @@ test("buildCommands: no proxy means no proxy vars, config mode is one command", 
     assert.ok(cmds[0].indexOf("--provider") === -1);
     const multi = parser.buildCommands("/opt/bin/codexbar", ["codex", "claude"], "");
     assert.equal(multi.length, 2);
-    assert.match(multi[1], /--provider claude/);
+    assert.match(multi[1], /--provider 'claude'/);
 });
 
 test("buildCostCommand: cost subcommand with proxy", () => {
     const cmd = parser.buildCostCommand("codexbar", "socks5://10.0.0.1:1080");
-    assert.match(cmd, /codexbar cost --format json --no-color/);
+    assert.match(cmd, /'codexbar' cost --format json --no-color/);
     assert.match(cmd, /ALL_PROXY='socks5:\/\/10\.0\.0\.1:1080'/);
     const plain = parser.buildCostCommand("codexbar", "");
     assert.ok(plain.indexOf("ALL_PROXY") === -1);
+});
+
+test("CLI commands: binary paths and provider ids are literal shell arguments", () => {
+    const path = "/opt/CLI tools/codex'bar";
+    const quoted = `'/opt/CLI tools/codex'"'"'bar'`;
+    const [usage] = parser.buildCommands(path, ["foo; bar"], "");
+    assert.ok(usage.endsWith(`${quoted} usage --format json --no-color --provider 'foo; bar'`));
+    assert.ok(parser.buildCostCommand(path, "").endsWith(`${quoted} cost --format json --no-color`));
 });
