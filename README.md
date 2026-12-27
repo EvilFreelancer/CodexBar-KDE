@@ -111,11 +111,50 @@ Plasma "executable" data engine on a timer, parses the JSON payloads in
 make dist    # builds org.rpa.codexbar-v<version>.plasmoid (zip of package/)
 ```
 
-The resulting `.plasmoid` file is what gets uploaded to
-[store.kde.org](https://store.kde.org) (profile → *Add Product*, category
-*KDE Plasma Extensions → Plasma Widgets*). `metadata.json` already carries
-`"X-Plasma-API-Minimum-Version": "6.0"`, which is required for the widget to
-show up in Plasma 6's *Get New Widgets* dialog.
+GitHub Releases hosts the package. Keep exactly one external download on the
+[store listing](https://store.kde.org/p/2365355/), pointing to the
+[stable asset](https://github.com/EvilFreelancer/CodexBar-KDE/releases/latest/download/org.rpa.codexbar.plasmoid).
+Do not upload a second copy. Keep `"X-Plasma-API-Minimum-Version": "6.0"`
+in `metadata.json` for Plasma 6's *Get New Widgets* dialog.
+
+### Updating the store listing (maintainers)
+
+`scripts/kde_store.py` checks the latest GitHub release against `metadata.json`
+and requires both published assets to have the same size and SHA-256 digest.
+Before and after saving, it checks that the release hasn't changed and
+verifies the public version, Homepage, logo, gallery, tags and single active
+Discover link. It never uploads, replaces or archives downloads.
+
+OpenDesktop saves the entire form. The script fills the often blank Homepage
+with the repository URL, refuses downgrades and reads the form again before
+writing. Avoid editing the listing during a run: this check is not an atomic
+lock. If the editor or public data format changes, check the site manually.
+Both public and authenticated requests ignore `.netrc` and proxy environment
+variables and require direct HTTPS access.
+
+1. Create a GitHub environment `kde-store` restricted to `main`. Require
+   reviewer approval. Put `OPENDESKTOP_USERNAME` and `OPENDESKTOP_PASSWORD`
+   in **environment secrets**, not repository variables. These credentials
+   grant account access, not just permission to edit this product.
+2. Run **Actions → KDE Store** on `main` with **apply** unchecked first.
+   This signs in and checks the current listing but does not save. The offline
+   tests use a synthetic editor. Check the real form before the first write,
+   especially the description, tags, logo, gallery and external download.
+3. Rerun with **apply** checked to publish. Verify the public listing manually
+   on the first run. If verification fails after submission, inspect the page
+   before retrying: the write may have succeeded before public caches refreshed.
+4. Optionally set the **repository variable** `KDE_STORE_AUTO=true` to run
+   after a successful Release workflow. Environment approval still applies.
+   Leave it unset for manual runs only.
+
+For local use install `python3-lxml` and `python3-requests` and supply the
+same two environment variables through a secret manager. Run
+`/usr/bin/python3 -I scripts/kde_store.py` to preview; add `--apply` to save.
+Offline tests need no credentials:
+
+```bash
+python3 -B -m unittest discover -s tests -p test_kde_store.py
+```
 
 ## Development
 
