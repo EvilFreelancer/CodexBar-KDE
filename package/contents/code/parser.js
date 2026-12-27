@@ -265,7 +265,12 @@ function payloadToModel(payload) {
     };
 }
 
-function parseUsageJson(text) {
+// Provider ids are keys in plain objects shared with QML.
+function validProviderId(id) {
+    return typeof id === "string" && id.trim().length > 0 && !(id in Object.prototype);
+}
+
+function parseUsageJson(text, exitCode) {
     var parsed;
     try {
         parsed = JSON.parse(text);
@@ -275,9 +280,20 @@ function parseUsageJson(text) {
     if (!Array.isArray(parsed)) {
         return { ok: false, error: "Unexpected codexbar payload (expected array)", models: [] };
     }
+    // CodexBar exits nonzero even for a complete list with provider errors.
+    // An unexplained failure (especially an empty array) must not evict data.
+    if (exitCode && !parsed.some(function(p) { return p && p.error && p.error.kind === "provider"; })) {
+        return { ok: false, error: "codexbar exited with code " + exitCode, models: [] };
+    }
     var models = [];
     for (var i = 0; i < parsed.length; i++) {
-        models.push(payloadToModel(parsed[i]));
+        var p = parsed[i];
+        var data = p && (p.usage || p.error || p.credits || p.openaiDashboard);
+        if (!data || typeof data !== "object" || Array.isArray(data) || !validProviderId(p.provider)
+            || (p.usage && p.usage.extraRateWindows && !Array.isArray(p.usage.extraRateWindows))) {
+            return { ok: false, error: "Invalid usage entry from codexbar", models: [] };
+        }
+        models.push(payloadToModel(p));
     }
     return { ok: true, error: "", models: models };
 }
@@ -346,12 +362,15 @@ function parseCostJson(text) {
     var byId = {};
     for (var i = 0; i < parsed.length; i++) {
         var p = parsed[i];
-        if (!p || !p.provider) {
-            continue;
+        if (!p || !validProviderId(p.provider) || !Array.isArray(p.daily || [])) {
+            return { ok: false, error: "Invalid cost entry from codexbar", byId: {} };
         }
         var daily = [];
         var rawDaily = p.daily || [];
         for (var j = 0; j < rawDaily.length; j++) {
+            if (!rawDaily[j] || typeof rawDaily[j].date !== "string") {
+                return { ok: false, error: "Invalid daily cost from codexbar", byId: {} };
+            }
             daily.push({
                 date: rawDaily[j].date || "",
                 totalCost: Number(rawDaily[j].totalCost) || 0,
@@ -434,34 +453,43 @@ function commandPrefix(proxyUrl) {
 // selection is empty (the CLI then reports the providers enabled in its own
 // config file).
 function buildCommands(codexbarPath, selected, proxyUrl) {
-    var base = commandPrefix(proxyUrl) + " " + codexbarPath + " usage --format json --no-color";
+    var base = commandPrefix(proxyUrl) + " " + shellQuote(codexbarPath) + " usage --format json --no-color";
     if (!selected || selected.length === 0) {
         return [base];
     }
     return selected.map(function(id) {
-        return base + " --provider " + id;
+        return base + " --provider " + shellQuote(id);
     });
 }
 
 function buildCostCommand(codexbarPath, proxyUrl) {
-    return commandPrefix(proxyUrl) + " " + codexbarPath + " cost --format json --no-color";
+    return commandPrefix(proxyUrl) + " " + shellQuote(codexbarPath) + " cost --format json --no-color";
 }
 
-// Merge freshly parsed provider models into the cached map. Successful
-// fetches replace the cache entry; errors keep the last good data and only
-// mark it stale, so panel gauges never blank out during background refreshes.
-function applyUpdate(prevById, models, nowMs) {
+// A full reply defines membership and order. A scoped reply updates just one
+// provider, so seed the map with the other selected providers' cached gauges.
+function applyUpdate(prevById, models, nowMs, selected) {
+    var scoped = selected && selected.length > 0;
+    var order = scoped ? selected : [];
     var byId = {};
-    var key;
-    for (key in prevById) {
-        byId[key] = prevById[key];
+    for (var i = 0; i < order.length; i++) {
+        var id = order[i];
+        if (prevById[id]) {
+            byId[id] = prevById[id];
+        }
     }
-    for (var i = 0; i < models.length; i++) {
-        var model = models[i];
-        var cached = byId[model.id];
+    for (var j = 0; j < models.length; j++) {
+        var model = models[j];
+        if (scoped && selected.indexOf(model.id) === -1) {
+            continue;
+        }
+        if (!scoped && !byId[model.id]) {
+            order.push(model.id);
+        }
+        var cached = byId[model.id] || prevById[model.id];
         if (model.error && cached && cached.windows && cached.windows.length > 0) {
             var stale = {};
-            for (key in cached) {
+            for (var key in cached) {
                 stale[key] = cached[key];
             }
             stale.staleError = model.error;
@@ -472,7 +500,7 @@ function applyUpdate(prevById, models, nowMs) {
         model.staleError = null;
         byId[model.id] = model;
     }
-    return { byId: byId };
+    return { byId: byId, order: order };
 }
 
 function formatAgo(thenMs, nowMs) {
@@ -502,7 +530,7 @@ function selectionList(csv) {
     var parts = csv.split(",");
     for (var i = 0; i < parts.length; i++) {
         var id = parts[i].trim();
-        if (id.length > 0) {
+        if (validProviderId(id) && out.indexOf(id) === -1) {
             out.push(id);
         }
     }

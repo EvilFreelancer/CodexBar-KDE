@@ -12,14 +12,15 @@ PlasmoidItem {
     // replaced when fresh data arrives, so the panel never blanks out while
     // a background refresh is in flight.
     property var modelsById: ({})
-    // Display order of provider ids (selection order, or arrival order when
-    // following the CLI config).
+    // Selection order, or the order of the last full CLI response.
     property var modelOrder: []
     // Ordered list consumed by the representations.
     property var models: []
     property string globalError: ""
     property bool loading: false
     property int pendingCount: 0
+    // Only configuration changes invalidate the current batch, not timer ticks.
+    property bool refreshQueued: false
     property double lastUpdatedMs: -1
     // Ticks every 30s so countdown and "ago" labels stay fresh.
     property double nowMs: Date.now()
@@ -80,13 +81,21 @@ PlasmoidItem {
         return lines.join("\n")
     }
 
-    onCommandsChanged: root.refresh()
+    onCommandsChanged: {
+        if (root.loading) {
+            root.refreshQueued = true
+        } else {
+            // Coalesce initial bindings and settings applied in the same turn.
+            Qt.callLater(root.refresh)
+        }
+    }
 
     function refresh() {
         if (root.loading) {
             return
         }
         root.loading = true
+        root.refreshQueued = false
         root.pendingCount = root.commands.length + (root.showCost ? 1 : 0)
         // Old models stay on screen; the executable engine reruns each
         // command and results merge in as they arrive.
@@ -109,7 +118,7 @@ PlasmoidItem {
     }
 
     function handleResult(stdout, stderr, exitCode) {
-        var parsed = Parser.parseUsageJson(stdout)
+        var parsed = Parser.parseUsageJson(stdout, exitCode)
         if (!parsed.ok) {
             var message = stderr && stderr.trim().length > 0
                 ? stderr.trim().split("\n").pop()
@@ -123,17 +132,13 @@ PlasmoidItem {
         }
         root.globalError = ""
         var now = Date.now()
-        var state = Parser.applyUpdate(root.modelsById, parsed.models, now)
+        var state = Parser.applyUpdate(root.modelsById, parsed.models, now, root.selectedProviders)
         root.modelsById = state.byId
-        var hadFreshData = parsed.models.some(function(m) { return !m.error })
-        if (hadFreshData) {
+        root.modelOrder = state.order
+        if (parsed.models.some(function(m) { return !m.error })) {
             root.lastUpdatedMs = now
-        }
-        for (var i = 0; i < parsed.models.length; i++) {
-            var id = parsed.models[i].id
-            if (root.modelOrder.indexOf(id) === -1) {
-                root.modelOrder = root.modelOrder.concat([id])
-            }
+        } else if (state.order.length === 0) {
+            root.lastUpdatedMs = -1
         }
         root.rebuildModels()
         root.persistCache()
@@ -170,7 +175,7 @@ PlasmoidItem {
         try {
             var cache = JSON.parse(raw)
             root.modelsById = cache.byId || {}
-            root.modelOrder = cache.order || []
+            root.modelOrder = Array.isArray(cache.order) ? cache.order.filter(Parser.validProviderId) : []
             root.costById = cache.costById || {}
             root.lastUpdatedMs = cache.updatedAtMs !== undefined ? cache.updatedAtMs : -1
             root.rebuildModels()
@@ -185,17 +190,23 @@ PlasmoidItem {
         connectedSources: []
         onNewData: function(source, data) {
             executable.disconnectSource(source)
-            root.pendingCount = Math.max(0, root.pendingCount - 1)
-            if (root.pendingCount === 0) {
-                root.loading = false
-            }
-            if (source === root.costCommand) {
-                root.handleCostResult(data["stdout"] || "")
-            } else {
-                root.handleResult(
-                    data["stdout"] || "",
-                    data["stderr"] || "",
-                    data["exit code"])
+            try {
+                // Never interpret old usage or cost results under new settings.
+                if (!root.refreshQueued) {
+                    if (source === root.costCommand) {
+                        root.handleCostResult(data["stdout"] || "")
+                    } else {
+                        root.handleResult(data["stdout"] || "", data["stderr"] || "", data["exit code"])
+                    }
+                }
+            } finally {
+                root.pendingCount = Math.max(0, root.pendingCount - 1)
+                if (root.pendingCount === 0) {
+                    root.loading = false
+                    if (root.refreshQueued) {
+                        Qt.callLater(root.refresh)
+                    }
+                }
             }
         }
     }
@@ -216,7 +227,7 @@ PlasmoidItem {
 
     Component.onCompleted: {
         root.loadCache()
-        root.refresh()
+        Qt.callLater(root.refresh)
     }
 
     compactRepresentation: CompactRepresentation {}
